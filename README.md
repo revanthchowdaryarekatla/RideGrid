@@ -103,5 +103,5 @@ npm run dev --workspace=@ridegrid/web
 ```
 
 ### Environment Variables & Deployment
-- **Server (`server/.env.example`):** `PORT=3001`, `REDIS_URL` *(optional)*, `OSRM_BASE_URL=https://router.project-osrm.org`, `SEED_FILE=./data/seed-drivers.json`
+- **Server (`server/.env.example`):** `PORT=3001`, `OSRM_BASE_URL=https://router.project-osrm.org`, `SEED_FILE=./data/seed-drivers.json`
 - **Web (`web/.env.example`):** `VITE_API_URL=http://localhost:3001`, `VITE_WS_URL=ws://localhost:3001/stream`, `VITE_TILE_URL=https://tile.openstreetmap.org/{z}/{x}/{y}.png`
