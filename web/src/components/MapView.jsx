@@ -20,7 +20,7 @@ function driverStateColor(state) {
  * - Configurable OSM basemap (VITE_TILE_URL) with dark-mode CSS filter on tiles only
  * - Smooth requestAnimationFrame interpolation of driver positions across ticks
  * - State colouring (IDLE grey, TO_PICKUP amber, ON_TRIP green)
- * - Waiting/matched rider pins + rider-to-driver lines + OSRM trip polyline
+ * - Waiting/matched rider pins + OSRM trip polyline
  * - H3/Square cell overlay (supply heatmap), demand layer, and hotspot labels
  */
 export default function MapView({
@@ -314,14 +314,13 @@ export default function MapView({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Render active simulation riders and rider-to-driver lines
+  // Render active simulation riders
   useEffect(() => {
     const group = layersRef.current.requests;
     if (!group) return;
     group.clearLayers();
     if (!activeRequests?.length) return;
 
-    const driverLookup = new Map(drivers.map((d) => [d.id, d]));
     for (const req of activeRequests.slice(0, 60)) {
       if (!req.pickup) continue;
       L.circleMarker([req.pickup.lat, req.pickup.lng], {
@@ -334,18 +333,8 @@ export default function MapView({
         .bindTooltip(`Rider ${req.id} (${req.state})`)
         .addTo(group);
 
-      if (req.driverId && driverLookup.has(req.driverId)) {
-        const drv = driverLookup.get(req.driverId);
-        L.polyline(
-          [
-            [req.pickup.lat, req.pickup.lng],
-            [drv.lat, drv.lng],
-          ],
-          { color: '#fbbf24', weight: 1.5, dashArray: '3 4', opacity: 0.8 }
-        ).addTo(group);
-      }
     }
-  }, [activeRequests, drivers]);
+  }, [activeRequests]);
 
   // Render query pin, k-nearest matches, batch matches, and Rider Mode OSRM route
   useEffect(() => {

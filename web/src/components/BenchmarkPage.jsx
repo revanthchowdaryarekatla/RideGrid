@@ -82,17 +82,17 @@ export default function BenchmarkPage() {
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
-          legend: { labels: { color: '#e6ecff' } },
+          legend: { labels: { color: '#64748b' } },
         },
         scales: {
           x: {
-            ticks: { color: '#93a3c8' },
+            ticks: { color: '#64748b' },
             grid: { color: 'rgba(147, 163, 200, 0.1)' },
           },
           y: {
             type: 'linear',
-            title: { display: true, text: 'Mean Latency (microseconds)', color: '#93a3c8' },
-            ticks: { color: '#93a3c8' },
+            title: { display: true, text: 'Mean Latency (microseconds)', color: '#64748b' },
+            ticks: { color: '#64748b' },
             grid: { color: 'rgba(147, 163, 200, 0.1)' },
           },
         },

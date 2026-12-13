@@ -31,7 +31,7 @@ export function createApp(options = {}) {
     cityId: state.cityId,
     driverCount: state.drivers.size || 1000,
     layout: state.layout,
-    tickMs: 500,
+    tickMs: 5000,
     drivers: state.drivers.size > 0 ? state.listDrivers() : undefined,
   });
 
@@ -517,7 +517,7 @@ export function createApp(options = {}) {
   });
 
   app.post('/sim/start', (req, res) => {
-    const tickMs = Math.min(2000, Math.max(100, Number(req.body?.tickMs ?? sim.tickMs)));
+    const tickMs = Math.min(10000, Math.max(100, Number(req.body?.tickMs ?? sim.tickMs)));
     const status = startSimulation({ tickMs });
     broadcast({ type: 'sim_status', ...status });
     res.json({ ok: true, ...status });

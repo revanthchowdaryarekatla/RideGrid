@@ -88,7 +88,7 @@ export function runBenchmark({ sizes = '1000,5000,20000', layout = 'uniform', qu
   return requestJson(`/bench?${params.toString()}`);
 }
 
-export function startSimulation({ tickMs = 500 } = {}) {
+export function startSimulation({ tickMs = 5000 } = {}) {
   return requestJson('/sim/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

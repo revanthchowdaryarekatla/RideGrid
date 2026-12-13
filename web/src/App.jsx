@@ -28,7 +28,29 @@ function formatDist(dist, unit, displayUnit = 'mi') {
   return metres < 1000 ? `${Math.round(metres)} m` : `${(metres / 1000).toFixed(2)} km`;
 }
 
+// How often driver points move; nearest-driver results are recalculated after each move
+const UPDATE_MS = 5000;
+
+function initialTheme() {
+  try {
+    return localStorage.getItem('theme') === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 export default function App() {
+  const [theme, setTheme] = useState(initialTheme);
+  const [moveSeq, setMoveSeq] = useState(0);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('theme', theme);
+    } catch {
+      // storage unavailable: theme lasts for this visit only
+    }
+  }, [theme]);
   const [tab, setTab] = useState('map'); // 'map' | 'metrics' | 'bench'
   const [mode, setMode] = useState('ops'); // 'ops' | 'rider'
 
@@ -138,6 +160,7 @@ export default function App() {
               return u ? { ...d, lat: u.lat, lng: u.lng, state: u.state } : d;
             })
           );
+          setMoveSeq((n) => n + 1);
         } else if (msg.type === 'events') {
           setActiveRequests((prev) => {
             const map = new Map(prev.map((r) => [r.id, r]));
@@ -254,14 +277,46 @@ export default function App() {
             });
         setMatchResult(res);
         if (res.params) setAutoParamsInfo(res.params);
-        setExplainData(null);
-        setExplainPlaying(false);
+        if (!overrides.keepExplain) {
+          setExplainData(null);
+          setExplainPlaying(false);
+        }
       } catch (err) {
         setError(err.message);
       }
     },
     [engine, k, vehicleType, onlyAvailable, useDispatchScore, maxRadiusM, autoParam, h3Res, cellSizeKm]
   );
+
+  // Recalculate everything on screen each time the driver points move
+  useEffect(() => {
+    if (!moveSeq) return;
+    const overlayEngine = engine === 'brute' || engine === 'redis' ? 'h3' : engine;
+    fetchCells(overlayEngine)
+      .then((res) => setCells(res.cells))
+      .catch(() => {});
+
+    if (batchResult) {
+      const riders = batchResult.assignments.map((a) => ({
+        id: a.riderId,
+        lat: a.riderLat,
+        lng: a.riderLng,
+      }));
+      batchMatchRiders({ riders, engine: engine === 'redis' ? 'h3' : engine })
+        .then(setBatchResult)
+        .catch((err) => setError(err.message));
+    } else if (queryPoint) {
+      runQuery(queryPoint.lat, queryPoint.lng, { keepExplain: true });
+      if (explainData) {
+        explainNearest({ ...queryPoint, k, engine })
+          .then((res) => {
+            setExplainData(res);
+            setExplainStep((s) => Math.min(s, res.steps.length - 1));
+          })
+          .catch((err) => setError(err.message));
+      }
+    }
+  }, [moveSeq]);
 
   async function handleMapClick(lat, lng) {
     if (mode === 'ops') {
@@ -282,7 +337,7 @@ export default function App() {
       setRiderRide({ status: 'FINDING' });
       try {
         if (!simRunning) {
-          await startSimulation({ tickMs: 500 });
+          await startSimulation({ tickMs: UPDATE_MS });
           setSimRunning(true);
         }
         const res = await submitRiderRequest(nextDraft);
@@ -327,7 +382,7 @@ export default function App() {
         await stopSimulation();
         setSimRunning(false);
       } else {
-        await startSimulation({ tickMs: 500 });
+        await startSimulation({ tickMs: UPDATE_MS });
         setSimRunning(true);
       }
     } catch (err) {
@@ -429,6 +484,9 @@ export default function App() {
           >
             Benchmarks
           </button>
+          <button className="tab-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            {theme === 'dark' ? '☀️ Light mode' : '🌙 Dark mode'}
+          </button>
         </div>
       </header>
 
@@ -483,7 +541,7 @@ export default function App() {
                         setRiderDraft(demoDraft);
                         setRiderRide({ status: 'FINDING' });
                         if (!simRunning) {
-                          await startSimulation({ tickMs: 500 });
+                          await startSimulation({ tickMs: UPDATE_MS });
                           setSimRunning(true);
                         }
                         const res = await submitRiderRequest(demoDraft);

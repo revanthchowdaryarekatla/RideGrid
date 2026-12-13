@@ -11,6 +11,28 @@
   --green: #22c55e;
   --amber: #f59e0b;
   --red: #ef4444;
+  --hint-bg: rgba(11, 16, 32, 0.88);
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --bg: #ffffff;
+  --panel: #f4f6fb;
+  --panel-alt: #ffffff;
+  --border: #d5dbea;
+  --text: #172033;
+  --muted: #55617d;
+  --accent: #2563eb;
+  --hint-bg: rgba(255, 255, 255, 0.92);
+  color-scheme: light;
+}
+
+:root[data-theme='light'] .agree-badge.ok {
+  color: #166534;
+}
+
+:root[data-theme='light'] .agree-badge.mismatch {
+  color: #991b1b;
 }
 
 * {
@@ -266,7 +288,7 @@ body {
 }
 
 /* Dark theme for OSM basemap tiles only; overlays, markers, and popups keep true colours */
-.leaflet-tile-pane {
+:root:not([data-theme='light']) .leaflet-tile-pane {
   filter: invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.9);
 }
 
@@ -294,7 +316,7 @@ body {
   top: 12px;
   left: 52px;
   z-index: 1000;
-  background: rgba(11, 16, 32, 0.88);
+  background: var(--hint-bg);
   border: 1px solid var(--border);
   color: var(--text);
   padding: 6px 12px;

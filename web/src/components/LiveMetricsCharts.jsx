@@ -32,12 +32,12 @@ function buildLineChart(canvas, datasets, yLabel) {
       animation: false,
       responsive: true,
       maintainAspectRatio: false,
-      plugins: { legend: { labels: { color: '#cbd5e1', boxWidth: 10, font: { size: 11 } } } },
+      plugins: { legend: { labels: { color: '#64748b', boxWidth: 10, font: { size: 11 } } } },
       scales: {
-        x: { ticks: { color: '#94a3b8', maxTicksLimit: 6 }, grid: { color: 'rgba(148,163,184,0.1)' } },
+        x: { ticks: { color: '#64748b', maxTicksLimit: 6 }, grid: { color: 'rgba(148,163,184,0.1)' } },
         y: {
-          title: { display: true, text: yLabel, color: '#94a3b8', font: { size: 10 } },
-          ticks: { color: '#94a3b8' },
+          title: { display: true, text: yLabel, color: '#64748b', font: { size: 10 } },
+          ticks: { color: '#64748b' },
           grid: { color: 'rgba(148,163,184,0.1)' },
         },
       },
@@ -102,8 +102,8 @@ export default function LiveMetricsCharts({ history, latestMetrics }) {
         maintainAspectRatio: false,
         plugins: { legend: { display: false } },
         scales: {
-          x: { ticks: { color: '#94a3b8' } },
-          y: { ticks: { color: '#94a3b8', precision: 0 }, grid: { color: 'rgba(148,163,184,0.1)' } },
+          x: { ticks: { color: '#64748b' } },
+          y: { ticks: { color: '#64748b', precision: 0 }, grid: { color: 'rgba(148,163,184,0.1)' } },
         },
       },
     });
