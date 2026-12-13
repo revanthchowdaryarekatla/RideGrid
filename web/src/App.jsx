@@ -29,7 +29,7 @@ function formatDist(dist, unit, displayUnit = 'mi') {
 }
 
 // How often driver points move; nearest-driver results are recalculated after each move
-const UPDATE_MS = 5000;
+const UPDATE_MS = 3000;
 
 function initialTheme() {
   try {
