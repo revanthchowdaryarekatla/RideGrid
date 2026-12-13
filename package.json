@@ -1,0 +1,19 @@
+{
+  "name": "ridegrid",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bench": "node packages/bench/src/run.js"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.0"
+  }
+}
