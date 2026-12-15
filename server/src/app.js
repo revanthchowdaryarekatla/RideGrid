@@ -36,7 +36,10 @@ export function createApp(options = {}) {
   });
 
   const app = express();
-  app.use(cors());
+  app.use(cors({
+    origin:"https://h3-spatialindex-engine-team-1.onrender.com/",
+    methods:["GET","POST","PUT","DELETE","PATCH"]
+  }));
   app.use(express.json());
 
   /** @type {Set<import('ws').WebSocket>} */
