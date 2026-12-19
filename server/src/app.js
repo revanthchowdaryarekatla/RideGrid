@@ -2,9 +2,16 @@ import cors from 'cors';
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import { benchmarkRedisGeo, runSizeBenchmarks } from '@ridegrid/bench';
-import { RedisGeoEngine } from '@ridegrid/engine';
-import { CITIES, TripSimulation, getCity, sampleCityPoint } from '@ridegrid/sim';
-import { getRoutePolyline } from './osrm.js';
+import { RedisGeoEngine, greatCircleDistance } from '@ridegrid/engine';
+import {
+  CITIES,
+  TripSimulation,
+  VEHICLE_PROFILES,
+  estimateFare,
+  getCity,
+  sampleCityPoint,
+} from '@ridegrid/sim';
+import { getMultiStopRoute, getRoutePolyline } from './osrm.js';
 import {
   REDIS_CHANNELS,
   RouteCache,
@@ -108,6 +115,43 @@ export function createApp(options = {}) {
       });
     pendingPickupRoutes.set(requestId, job);
   };
+
+  // Ride pooling: one multi-stop road route (driver -> pickup 1 -> pickup 2 -> drop-off 1 -> drop-off 2)
+  sim.onPoolMatch = ({ poolId, driverId, from, stops }) => {
+    getMultiStopRoute({
+      points: [from, ...stops.map((s) => ({ lat: s.lat, lng: s.lng }))],
+      timeoutMs: 3000,
+    })
+      .then((route) => {
+        const result = sim.setPoolRoute(poolId, route.source === 'osrm' ? route.polyline : null);
+        const pool = sim.pools.get(poolId);
+        pubsubHub.publish(REDIS_CHANNELS.EVENTS, {
+          type: 'events',
+          events: [
+            {
+              type: 'pool_route',
+              poolId,
+              driverId,
+              requestIds: pool?.requestIds ?? [],
+              stops: pool?.stops ?? stops,
+              polyline: result?.polyline ?? route.polyline,
+              routeSource: route.source,
+            },
+          ],
+        });
+      })
+      .catch(() => {
+        sim.setPoolRoute(poolId, null);
+      });
+  };
+
+  function polylineLengthM(points) {
+    let total = 0;
+    for (let i = 1; i < points.length; i += 1) {
+      total += greatCircleDistance(points[i - 1].lat, points[i - 1].lng, points[i].lat, points[i].lng);
+    }
+    return total;
+  }
 
   function buildMetricsPayload() {
     return {
@@ -653,6 +697,46 @@ export function createApp(options = {}) {
     res.json({ ok: true, created: created.length });
   });
 
+  // Fare + nearest-driver ETA for every vehicle type (the rider's "choose a ride" screen)
+  app.get('/fare/estimate', (req, res) => {
+    const pLat = Number(req.query.pickupLat);
+    const pLng = Number(req.query.pickupLng);
+    const dLat = Number(req.query.dropLat);
+    const dLng = Number(req.query.dropLng);
+    if (![pLat, pLng, dLat, dLng].every(Number.isFinite)) {
+      return res
+        .status(400)
+        .json({ error: 'pickupLat, pickupLng, dropLat and dropLng are required numbers' });
+    }
+
+    const speedMps = (sim.city.avgSpeedKmh * 1000) / 3600;
+    const roadM = greatCircleDistance(pLat, pLng, dLat, dLng) * 1.3; // straight line -> road factor
+    const durationSec = roadM / speedMps;
+    const isKm = sim.engineName === 'square';
+
+    const options = Object.entries(VEHICLE_PROFILES).map(([type, profile]) => {
+      const out = sim.activeEngine.knn(pLat, pLng, 3, (a) => a.available === true && a.type === type);
+      const nearest = out.results[0];
+      const nearestM = nearest ? (isKm ? nearest.dist * 1000 : nearest.dist) : null;
+      const etaMin = nearestM == null ? null : Math.max(1, Math.round((nearestM * 1.3) / speedMps / 60));
+      const base = { cityId: sim.cityId, type, distanceM: roadM, durationSec };
+      return {
+        type,
+        label: profile.label,
+        emoji: profile.emoji,
+        seats: profile.seats,
+        poolAllowed: profile.poolAllowed,
+        available: nearest != null && nearestM <= sim.maxRadiusM,
+        nearestM: nearestM == null ? null : Math.round(nearestM),
+        etaMin,
+        fare: estimateFare(base),
+        poolFare: profile.poolAllowed ? estimateFare({ ...base, pooled: true }) : null,
+      };
+    });
+
+    return res.json({ ok: true, distanceM: Math.round(roadM), durationSec: Math.round(durationSec), options });
+  });
+
   app.post('/rider/request', async (req, res) => {
     const pickup = req.body?.pickup;
     const dropoff = req.body?.dropoff;
@@ -667,15 +751,42 @@ export function createApp(options = {}) {
       return res.status(400).json({ error: 'pickup {lat, lng} and dropoff {lat, lng} are required' });
     }
 
+    const vehicleType = req.body?.vehicleType ? String(req.body.vehicleType) : null;
+    if (vehicleType && !VEHICLE_PROFILES[vehicleType]) {
+      return res.status(400).json({
+        error: `vehicleType must be one of: ${Object.keys(VEHICLE_PROFILES).join(', ')}`,
+      });
+    }
+    const pool = Boolean(req.body?.pool);
+    const effectiveType = vehicleType ?? (pool ? 'cab' : null);
+    if (pool && !VEHICLE_PROFILES[effectiveType].poolAllowed) {
+      return res.status(400).json({ error: 'Ride pooling is not available for bikes' });
+    }
+
     const p = { lat: Number(pickup.lat), lng: Number(pickup.lng) };
     const d = { lat: Number(dropoff.lat), lng: Number(dropoff.lng) };
     const route = await getRoutePolyline({ pickup: p, dropoff: d, routeCache });
+
+    // Fare from the real road distance of the planned trip
+    const distanceM = polylineLengthM(route.polyline);
+    const durationSec = distanceM / ((sim.city.avgSpeedKmh * 1000) / 3600);
+    const fareType = effectiveType ?? 'cab';
+    const fareBase = { cityId: sim.cityId, type: fareType, distanceM, durationSec };
+    const fare = {
+      solo: estimateFare(fareBase),
+      pooled: VEHICLE_PROFILES[fareType].poolAllowed ? estimateFare({ ...fareBase, pooled: true }) : null,
+      distanceM: Math.round(distanceM),
+      durationSec: Math.round(durationSec),
+    };
 
     const created = sim.createRequest({
       pickup: p,
       dropoff: d,
       isUser: true,
       tripPath: route.polyline,
+      vehicleType: effectiveType,
+      pool,
+      fare,
     });
 
     // Run one immediate step attempt so the rider gets instant matching feedback
@@ -695,6 +806,7 @@ export function createApp(options = {}) {
       polyline: route.polyline,
       pickupPolyline: pickupRoute?.polyline ?? null,
       pickupRouteSource: pickupRoute?.source ?? null,
+      fare,
       cacheHitRate: routeCache.hitRate,
     });
   });

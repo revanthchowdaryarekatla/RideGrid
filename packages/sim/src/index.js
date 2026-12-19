@@ -3,6 +3,7 @@ import { CITIES, DEFAULT_CITY_ID, getCity, isPointOnLand } from './cities.js';
 import { DRIVER_STATES, REQUEST_STATES, TripSimulation } from './simulation.js';
 
 export { CITIES, DEFAULT_CITY_ID, DRIVER_STATES, REQUEST_STATES, TripSimulation, getCity, isPointOnLand };
+export { POOL_DISCOUNT, VEHICLE_PROFILES, estimateFare } from './fares.js';
 
 const VEHICLE_TYPES = ['bike', 'auto', 'cab'];
 

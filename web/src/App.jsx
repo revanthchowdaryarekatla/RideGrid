@@ -5,6 +5,7 @@ import {
   batchMatchRiders,
   explainNearest,
   fetchCells,
+  fetchFareEstimates,
   fetchDrivers,
   queryDispatch,
   queryNearest,
@@ -111,6 +112,11 @@ export default function App() {
   const [riderDraft, setRiderDraft] = useState(null); // { pickup, dropoff }
   const [riderRide, setRiderRide] = useState(null); // { requestId, status, driver, distM, routeSource, polyline }
   const [pickupRoutes, setPickupRoutes] = useState({}); // requestId -> road polyline (driver -> pickup)
+  const [rideOptions, setRideOptions] = useState(null); // fare + ETA per vehicle type
+  const [optionsLoading, setOptionsLoading] = useState(false);
+  const [selectedVehicle, setSelectedVehicle] = useState('cab');
+  const [poolOn, setPoolOn] = useState(false);
+  const [poolRoutes, setPoolRoutes] = useState({}); // poolId -> { polyline, stops, requestIds }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
@@ -198,10 +204,37 @@ export default function App() {
             if (ev.type === 'pickup_route' && Array.isArray(ev.polyline)) {
               setPickupRoutes((prev) => ({ ...prev, [ev.requestId]: ev.polyline }));
             }
+            if (ev.type === 'pool_route' && Array.isArray(ev.polyline)) {
+              setPoolRoutes((prev) => ({
+                ...prev,
+                [ev.poolId]: { polyline: ev.polyline, stops: ev.stops ?? [], requestIds: ev.requestIds ?? [] },
+              }));
+            }
             setRiderRide((cur) => {
+              if (ev.type === 'pool_matched') {
+                if (!cur || !ev.requestIds?.includes(cur.requestId)) return cur;
+                return {
+                  ...cur,
+                  poolId: ev.poolId,
+                  poolInfo: {
+                    savedM: ev.savedM,
+                    soloM: ev.soloM,
+                    plannedM: ev.plannedM,
+                    simulatedPartner: ev.simulatedPartner,
+                    stops: ev.stops ?? [],
+                  },
+                };
+              }
               if (!cur || cur.requestId !== ev.requestId) return cur;
+              if (ev.type === 'pool_fallback') return { ...cur, poolFallback: true };
               if (ev.type === 'matched') {
-                return { ...cur, status: 'TO_PICKUP', driverId: ev.driverId, distM: ev.distM };
+                return {
+                  ...cur,
+                  status: 'TO_PICKUP',
+                  driverId: ev.driverId,
+                  distM: ev.distM,
+                  poolId: ev.poolId ?? cur.poolId,
+                };
               }
               if (ev.type === 'pickup') return { ...cur, status: 'ON_TRIP' };
               if (ev.type === 'completed') return { ...cur, status: 'COMPLETED' };
@@ -329,45 +362,85 @@ export default function App() {
       return;
     }
 
-    // Rider mode: tap pickup, then tap drop-off
+    // Rider mode: tap pickup, then tap drop-off, then choose a ride (vehicle + optional pool)
     if (!riderDraft?.pickup || (riderDraft.pickup && riderDraft.dropoff)) {
       setRiderDraft({ pickup: { lat, lng }, dropoff: null });
       setRiderRide(null);
+      setRideOptions(null);
       return;
     }
 
     if (riderDraft.pickup && !riderDraft.dropoff) {
-      const nextDraft = { pickup: riderDraft.pickup, dropoff: { lat, lng } };
-      setRiderDraft(nextDraft);
-      setRiderRide({ status: 'FINDING' });
-      try {
-        if (!simRunning) {
-          await startSimulation({ tickMs: UPDATE_MS });
-          setSimRunning(true);
-        }
-        const res = await submitRiderRequest(nextDraft);
-        const req = res.request;
-        if (res.pickupPolyline) {
-          setPickupRoutes((prev) => ({ ...prev, [req.id]: res.pickupPolyline }));
-        }
-        setRiderRide({
-          requestId: req.id,
-          status:
-            req.state === 'COMPLETED'
-              ? 'COMPLETED'
-              : req.state === 'PICKED_UP'
-              ? 'ON_TRIP'
-              : req.state === 'MATCHED'
-              ? 'TO_PICKUP'
-              : 'FINDING',
-          driverId: req.driverId,
-          distM: req.matchDistM,
-          routeSource: res.routeSource,
-          polyline: res.polyline,
-        });
-      } catch (err) {
-        setError(err.message);
+      prepareRide({ pickup: riderDraft.pickup, dropoff: { lat, lng } });
+    }
+  }
+
+  // Load fares + ETAs for bike / auto / cab so the rider can choose
+  async function prepareRide(draft) {
+    setRiderDraft(draft);
+    setRiderRide(null);
+    setRideOptions(null);
+    setOptionsLoading(true);
+    setError(null);
+    try {
+      const est = await fetchFareEstimates(draft);
+      setRideOptions(est);
+      const current = est.options.find((o) => o.type === selectedVehicle);
+      if (!current?.available) {
+        const firstAvailable = est.options.find((o) => o.available);
+        if (firstAvailable) setSelectedVehicle(firstAvailable.type);
       }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setOptionsLoading(false);
+    }
+  }
+
+  // Send the ride request with the chosen vehicle type and pool option
+  async function requestRide() {
+    if (!riderDraft?.pickup || !riderDraft?.dropoff) return;
+    const option = rideOptions?.options.find((o) => o.type === selectedVehicle);
+    const wantsPool = poolOn && Boolean(option?.poolAllowed);
+    setRiderRide({ status: 'FINDING', vehicleType: selectedVehicle, pool: wantsPool });
+    try {
+      if (!simRunning) {
+        await startSimulation({ tickMs: UPDATE_MS });
+        setSimRunning(true);
+      }
+      const res = await submitRiderRequest({
+        pickup: riderDraft.pickup,
+        dropoff: riderDraft.dropoff,
+        vehicleType: selectedVehicle,
+        pool: wantsPool,
+      });
+      const req = res.request;
+      if (res.pickupPolyline) {
+        setPickupRoutes((prev) => ({ ...prev, [req.id]: res.pickupPolyline }));
+      }
+      setRiderRide((cur) => ({
+        ...cur,
+        requestId: req.id,
+        status:
+          req.state === 'COMPLETED'
+            ? 'COMPLETED'
+            : req.state === 'PICKED_UP'
+            ? 'ON_TRIP'
+            : req.state === 'MATCHED'
+            ? 'TO_PICKUP'
+            : 'FINDING',
+        driverId: req.driverId,
+        distM: req.matchDistM,
+        routeSource: res.routeSource,
+        polyline: res.polyline,
+        vehicleType: selectedVehicle,
+        pool: wantsPool,
+        fare: res.fare,
+        poolId: req.poolId ?? null,
+      }));
+    } catch (err) {
+      setError(err.message);
+      setRiderRide(null);
     }
   }
 
@@ -534,50 +607,141 @@ export default function App() {
               <div className="card">
                 <h2>Rider Mode ({cityConfig.name})</h2>
                 <p style={{ fontSize: '0.8rem', color: '#93a3c8', marginTop: 0 }}>
-                  Tap a pickup point, then tap a drop-off point on the map. Uses OSRM routing with
-                  Redis cache + straight-line fallback.
+                  Tap a pickup point, then a drop-off point. Pick Bike, Auto or Cab — or share the ride
+                  (Pool) with a co-rider heading your way. Uses OSRM road routing.
                 </p>
                 {!riderRide && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div className="agree-badge ok">
-                      {riderDraft?.pickup ? 'Now tap drop-off on map' : 'Tap pickup on map'}
-                    </div>
-                    <button
-                      className="small-btn"
-                      onClick={async () => {
-                        const p = cityConfig.hotspots?.[0] ?? { lat: 40.758, lng: -73.9855 };
-                        const d = cityConfig.hotspots?.[1] ?? { lat: 40.7075, lng: -74.0113 };
-                        const demoDraft = {
-                          pickup: { lat: p.lat, lng: p.lng },
-                          dropoff: { lat: d.lat, lng: d.lng },
-                        };
-                        setRiderDraft(demoDraft);
-                        setRiderRide({ status: 'FINDING' });
-                        if (!simRunning) {
-                          await startSimulation({ tickMs: UPDATE_MS });
-                          setSimRunning(true);
-                        }
-                        const res = await submitRiderRequest(demoDraft);
-                        const req = res.request;
-        if (res.pickupPolyline) {
-          setPickupRoutes((prev) => ({ ...prev, [req.id]: res.pickupPolyline }));
-        }
-                        setRiderRide({
-                          requestId: req.id,
-                          status: req.state === 'MATCHED' ? 'TO_PICKUP' : 'FINDING',
-                          driverId: req.driverId,
-                          distM: req.matchDistM,
-                          routeSource: res.routeSource,
-                          polyline: res.polyline,
-                        });
-                      }}
-                    >
-                      Quick Demo Ride (Hotspot 1 → Hotspot 2)
-                    </button>
+                    {!riderDraft?.dropoff && (
+                      <div className="agree-badge ok">
+                        {riderDraft?.pickup ? 'Now tap drop-off on map' : 'Tap pickup on map'}
+                      </div>
+                    )}
+                    {!riderDraft?.dropoff && (
+                      <button
+                        className="small-btn"
+                        onClick={() => {
+                          const p = cityConfig.hotspots?.[0] ?? { lat: 40.758, lng: -73.9855 };
+                          const d = cityConfig.hotspots?.[1] ?? { lat: 40.7075, lng: -74.0113 };
+                          prepareRide({
+                            pickup: { lat: p.lat, lng: p.lng },
+                            dropoff: { lat: d.lat, lng: d.lng },
+                          });
+                        }}
+                      >
+                        Quick Demo Route (Hotspot 1 → Hotspot 2)
+                      </button>
+                    )}
+
+                    {riderDraft?.dropoff && (
+                      <>
+                        <div style={{ fontSize: '0.8rem', color: '#93a3c8' }}>
+                          {optionsLoading || !rideOptions
+                            ? 'Getting fares…'
+                            : `Trip ≈ ${formatDist(rideOptions.distanceM, 'm', cityConfig.distanceUnit)} · about ${Math.max(
+                                1,
+                                Math.round(rideOptions.durationSec / 60)
+                              )} min`}
+                        </div>
+
+                        {rideOptions?.options.map((o) => {
+                          const selected = selectedVehicle === o.type;
+                          const showPool = poolOn && o.poolAllowed && o.poolFare;
+                          return (
+                            <button
+                              key={o.type}
+                              disabled={!o.available}
+                              onClick={() => {
+                                setSelectedVehicle(o.type);
+                                if (!o.poolAllowed) setPoolOn(false);
+                              }}
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
+                                padding: '8px 10px',
+                                borderRadius: 8,
+                                border: selected ? '1px solid #38bdf8' : '1px solid #2a3a5e',
+                                background: selected ? 'rgba(56,189,248,0.15)' : 'transparent',
+                                color: 'inherit',
+                                cursor: o.available ? 'pointer' : 'not-allowed',
+                                opacity: o.available ? 1 : 0.45,
+                                fontSize: '0.85rem',
+                                textAlign: 'left',
+                              }}
+                            >
+                              <span>
+                                {o.emoji} <strong>{o.label}</strong>
+                                <span style={{ color: '#93a3c8' }}>
+                                  {' '}· {o.seats} seat{o.seats > 1 ? 's' : ''}
+                                  {o.available ? ` · ${o.etaMin} min away` : ' · no drivers nearby'}
+                                </span>
+                              </span>
+                              <span style={{ fontWeight: 700 }}>
+                                {showPool ? (
+                                  <>
+                                    <s style={{ color: '#93a3c8', fontWeight: 400 }}>{o.fare.display}</s>{' '}
+                                    {o.poolFare.display}
+                                  </>
+                                ) : (
+                                  o.fare.display
+                                )}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        {(() => {
+                          const opt = rideOptions?.options.find((o) => o.type === selectedVehicle);
+                          const canPool = Boolean(opt?.poolAllowed);
+                          return (
+                            <>
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  gap: 8,
+                                  alignItems: 'flex-start',
+                                  fontSize: '0.82rem',
+                                  opacity: canPool ? 1 : 0.5,
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={poolOn && canPool}
+                                  disabled={!canPool}
+                                  onChange={(e) => setPoolOn(e.target.checked)}
+                                />
+                                <span>
+                                  👥 <strong>Share ride (Pool)</strong> — about 30% cheaper, shared with one
+                                  co-rider heading your way.
+                                  {!canPool && ' Not available for bikes.'}
+                                </span>
+                              </label>
+                              <button
+                                className="primary-btn"
+                                disabled={!opt?.available}
+                                onClick={requestRide}
+                              >
+                                {opt
+                                  ? `Request ${opt.label}${poolOn && canPool ? ' Pool' : ''}`
+                                  : 'Request ride'}
+                              </button>
+                            </>
+                          );
+                        })()}
+                      </>
+                    )}
                   </div>
                 )}
                 {riderRide?.status === 'FINDING' && (
-                  <div className="agree-badge ok">Finding nearest driver...</div>
+                  <div className="agree-badge ok">
+                    {riderRide.poolFallback
+                      ? 'No co-rider found — matching you with a solo ride…'
+                      : riderRide.pool
+                      ? '👥 Looking for a co-rider heading your way…'
+                      : 'Finding nearest driver...'}
+                  </div>
                 )}
                 {(riderRide?.status === 'TO_PICKUP' || riderRide?.status === 'ON_TRIP') && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -600,7 +764,51 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+                    {riderRide.pool && riderRide.poolInfo && (
+                      <div
+                        style={{
+                          border: '1px solid #a78bfa',
+                          borderRadius: 8,
+                          padding: '8px 10px',
+                          fontSize: '0.82rem',
+                          background: 'rgba(167,139,250,0.12)',
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                          👥 Sharing with {riderRide.poolInfo.simulatedPartner ? 'a simulated co-rider' : 'a co-rider'}
+                        </div>
+                        <div style={{ color: '#c4b5fd' }}>
+                          Shared route {(riderRide.poolInfo.plannedM / 1000).toFixed(1)} km instead of{' '}
+                          {(riderRide.poolInfo.soloM / 1000).toFixed(1)} km — saves{' '}
+                          {(riderRide.poolInfo.savedM / 1000).toFixed(1)} km of driving.
+                        </div>
+                        {(poolRoutes[riderRide.poolId]?.stops ?? riderRide.poolInfo.stops).length > 0 && (
+                          <ol style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                            {(poolRoutes[riderRide.poolId]?.stops ?? riderRide.poolInfo.stops).map((st, i) => (
+                              <li key={`${st.requestId}-${st.kind}-${i}`}>
+                                {st.kind === 'pickup' ? 'Pick up' : 'Drop off'}{' '}
+                                {st.requestId === riderRide.requestId ? <strong>you</strong> : 'co-rider'}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                    )}
+                    {riderRide.pool && !riderRide.poolInfo && riderRide.poolFallback && (
+                      <div className="agree-badge mismatch">No co-rider found — riding solo at the normal fare</div>
+                    )}
                     <div className="stat-grid">
+                      <div className="stat-box">
+                        <div className="label">Fare</div>
+                        <div className="value">
+                          {riderRide.fare
+                            ? riderRide.poolInfo && riderRide.fare.pooled
+                              ? riderRide.fare.pooled.display
+                              : riderRide.fare.solo.display
+                            : '—'}
+                          {riderRide.poolInfo && riderRide.fare?.pooled ? ' (pool)' : ''}
+                        </div>
+                      </div>
                       <div className="stat-box">
                         <div className="label">Driver</div>
                         <div className="value">{riderRide.driverId}</div>
@@ -629,12 +837,27 @@ export default function App() {
                 )}
                 {riderRide?.status === 'COMPLETED' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div className="agree-badge ok">Trip Completed!</div>
+                    <div className="agree-badge ok">
+                      Trip Completed!
+                      {riderRide.fare
+                        ? ` Fare ${
+                            riderRide.poolInfo && riderRide.fare.pooled
+                              ? riderRide.fare.pooled.display
+                              : riderRide.fare.solo.display
+                          }`
+                        : ''}
+                    </div>
+                    {riderRide.poolInfo && (
+                      <div style={{ fontSize: '0.82rem', color: '#c4b5fd' }}>
+                        👥 Pooling saved {(riderRide.poolInfo.savedM / 1000).toFixed(1)} km of driving.
+                      </div>
+                    )}
                     <button
                       className="primary-btn"
                       onClick={() => {
                         setRiderDraft({ pickup: null, dropoff: null });
                         setRiderRide(null);
+                        setRideOptions(null);
                       }}
                     >
                       Request Another Ride
@@ -994,6 +1217,8 @@ export default function App() {
             riderRide={riderRide}
             riderPolyline={riderRide?.polyline}
             riderPickupPolyline={riderPickupRoute}
+            poolRoute={riderRide?.poolId ? poolRoutes[riderRide.poolId] : null}
+            riderRequestId={riderRide?.requestId}
             onMapClick={handleMapClick}
           />
         </div>

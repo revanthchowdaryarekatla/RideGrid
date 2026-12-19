@@ -120,12 +120,23 @@ export function triggerSurge(count = 15) {
   });
 }
 
-export function submitRiderRequest({ pickup, dropoff }) {
+export function submitRiderRequest({ pickup, dropoff, vehicleType, pool }) {
   return requestJson('/rider/request', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pickup, dropoff }),
+    body: JSON.stringify({ pickup, dropoff, vehicleType, pool }),
   });
+}
+
+/** Fare + nearest-driver ETA for every vehicle type (bike, auto, cab). */
+export function fetchFareEstimates({ pickup, dropoff }) {
+  const params = new URLSearchParams({
+    pickupLat: String(pickup.lat),
+    pickupLng: String(pickup.lng),
+    dropLat: String(dropoff.lat),
+    dropLng: String(dropoff.lng),
+  });
+  return requestJson(`/fare/estimate?${params.toString()}`);
 }
 
 export function batchMatchRiders({ riders, engine }) {

@@ -42,6 +42,8 @@ export default function MapView({
   riderRide,
   riderPolyline,
   riderPickupPolyline,
+  poolRoute,
+  riderRequestId,
   onMapClick,
 }) {
   const containerRef = useRef(null);
@@ -366,11 +368,40 @@ export default function MapView({
         .bindTooltip('Drop-off')
         .addTo(group);
     }
-    if (riderPolyline?.length >= 2) {
+    if (riderPolyline?.length >= 2 && !poolRoute) {
       L.polyline(
         riderPolyline.map((p) => [p.lat, p.lng]),
         { color: '#38bdf8', weight: 4, opacity: 0.9 }
       ).addTo(group);
+    }
+
+    // Ride pooling: one shared multi-stop road route with numbered stops
+    if (poolRoute?.polyline?.length >= 2) {
+      L.polyline(
+        poolRoute.polyline.map((p) => [p.lat, p.lng]),
+        { color: '#a78bfa', weight: 5, opacity: 0.9 }
+      )
+        .bindTooltip('Shared pool route')
+        .addTo(group);
+
+      (poolRoute.stops ?? []).forEach((stop, i) => {
+        const mine = stop.requestId === riderRequestId;
+        const bg = !mine ? '#a78bfa' : stop.kind === 'pickup' ? '#22c55e' : '#ef4444';
+        const icon = L.divIcon({
+          className: '',
+          html:
+            `<div style="width:24px;height:24px;border-radius:50%;background:${bg};color:#0b1220;` +
+            `font-weight:800;font-size:12px;display:flex;align-items:center;justify-content:center;` +
+            `border:2px solid #fff;box-shadow:0 0 6px rgba(0,0,0,.5)">${i + 1}</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+        L.marker([stop.lat, stop.lng], { icon, zIndexOffset: 900 })
+          .bindTooltip(
+            `${i + 1}. ${stop.kind === 'pickup' ? 'Pick up' : 'Drop off'} ${mine ? '(you)' : '(co-rider)'}`
+          )
+          .addTo(group);
+      });
     }
 
     // Highlight the assigned Rider View driver with a glowing vehicle icon (bike / auto / cab)
@@ -381,7 +412,7 @@ export default function MapView({
         const emoji = vType === 'bike' ? '🏍️' : vType === 'auto' ? '🛺' : '🚕';
         const isTrip = riderRide.status === 'ON_TRIP';
 
-        if (!isTrip && riderDraft?.pickup) {
+        if (!isTrip && riderDraft?.pickup && !poolRoute) {
           if (riderPickupPolyline?.length >= 2) {
             // Road route the driver is actually following to the pickup (only the part still ahead)
             L.polyline(
@@ -474,7 +505,7 @@ export default function MapView({
         }).addTo(group);
       }
     }
-  }, [queryPoint, matchResult, batchResult, riderDraft, riderRide, riderPolyline, riderPickupPolyline, drivers]);
+  }, [queryPoint, matchResult, batchResult, riderDraft, riderRide, riderPolyline, riderPickupPolyline, poolRoute, riderRequestId, drivers]);
 
   return (
     <div className="map-wrap">

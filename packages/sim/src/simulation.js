@@ -4,9 +4,11 @@ import {
   SquareGrid,
   createProjector,
   greatCircleDistance,
+  planPoolRoute,
+  poolCompatible,
   scoreDispatchCandidate,
 } from '@ridegrid/engine';
-import { getCity } from './cities.js';
+import { getCity, isPointOnLand } from './cities.js';
 import { createRng, generateDrivers, sampleCityPoint } from './index.js';
 
 export const DRIVER_STATES = Object.freeze({
@@ -36,6 +38,38 @@ function samplePoisson(lambda, rand) {
     p *= rand();
   } while (p > L);
   return k - 1;
+}
+
+/**
+ * Split one multi-stop road polyline into per-stop legs. Each stop is matched to the nearest
+ * polyline vertex at or after the previous stop, so legs follow the route in order.
+ */
+function splitPolylineByStops(polyline, stops) {
+  if (!Array.isArray(polyline) || polyline.length < 2) return null;
+  const idx = [];
+  let from = 0;
+  for (const stop of stops) {
+    let best = from;
+    let bestD = Infinity;
+    for (let i = from; i < polyline.length; i += 1) {
+      const d = greatCircleDistance(stop.lat, stop.lng, polyline[i].lat, polyline[i].lng);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    idx.push(best);
+    from = best;
+  }
+  const legs = [];
+  let start = 0;
+  for (let j = 0; j < idx.length; j += 1) {
+    const seg = polyline.slice(start, idx[j] + 1).map((p) => ({ lat: p.lat, lng: p.lng }));
+    if (seg.length === 0) seg.push({ lat: stops[j].lat, lng: stops[j].lng });
+    legs.push(seg);
+    start = idx[j];
+  }
+  return legs;
 }
 
 /** Failsafe: release a driver waiting for a road route after this many ticks. */
@@ -102,6 +136,22 @@ export class TripSimulation {
      */
     this.onUserMatch = options.onUserMatch ?? null;
 
+    /**
+     * Optional hook for pooled trips. Called on match with `{ poolId, driverId, from, stops }`
+     * so the host can fetch one multi-stop road route and call `setPoolRoute()`.
+     */
+    this.onPoolMatch = options.onPoolMatch ?? null;
+    /** Spawn a simulated co-rider when a rider's pool request finds no real partner. */
+    this.autoPoolPartner = options.autoPoolPartner ?? true;
+    /** Seconds to wait for a pool partner before falling back to a solo ride. */
+    this.poolWaitSec = options.poolWaitSec ?? 20;
+    /** Seconds before a simulated co-rider appears (when autoPoolPartner is on). */
+    this.poolPartnerDelaySec = options.poolPartnerDelaySec ?? 3;
+    this.maxDetourFactor = options.maxDetourFactor ?? 1.6;
+    /** @type {Map<string, object>} */
+    this.pools = new Map();
+    this.poolSeq = 0;
+
     this.cityId = cityId;
     this.city = getCity(cityId);
     this.layout = layout;
@@ -136,6 +186,9 @@ export class TripSimulation {
       bruteLatencyUs: 0,
       parityChecks: 0,
       parityMismatches: 0,
+      pooledTrips: 0,
+      poolRiders: 0,
+      poolSavedM: 0,
     };
 
     this._initEnginesAndDrivers(driverCount, options.drivers);
@@ -172,6 +225,7 @@ export class TripSimulation {
 
     this.drivers.clear();
     this.requests.clear();
+    this.pools.clear();
 
     for (const d of list) {
       const attrs = {
@@ -212,7 +266,16 @@ export class TripSimulation {
   /**
    * Create a new ride request (background or user-initiated).
    */
-  createRequest({ pickup, dropoff, isUser = false, pickupPath = null, tripPath = null } = {}) {
+  createRequest({
+    pickup,
+    dropoff,
+    isUser = false,
+    pickupPath = null,
+    tripPath = null,
+    vehicleType = null,
+    pool = false,
+    fare = null,
+  } = {}) {
     this.reqSeq += 1;
     const id = `req-${this.reqSeq}`;
     const p =
@@ -245,6 +308,13 @@ export class TripSimulation {
       isUser,
       pickupPath,
       tripPath,
+      vehicleType,
+      pool,
+      poolId: null,
+      poolFallback: false,
+      partnerSpawned: false,
+      simulatedPartner: false,
+      fare,
     };
     this.requests.set(id, req);
     this.metrics.totalRequests += 1;
@@ -252,7 +322,8 @@ export class TripSimulation {
   }
 
   _tryMatchRequest(req, events) {
-    const filter = (attrs) => attrs.available === true;
+    const wantType = req.vehicleType;
+    const filter = (attrs) => attrs.available === true && (!wantType || attrs.type === wantType);
 
     const t0 = process.hrtime.bigint();
     const out = this.activeEngine.knn(req.pickup.lat, req.pickup.lng, this.k, filter);
@@ -371,6 +442,297 @@ export class TripSimulation {
     return path;
   }
 
+  /** Nearest idle driver (optionally of one vehicle type) using the active spatial engine. */
+  _findIdleDriver(lat, lng, type = null) {
+    const filter = (attrs) => attrs.available === true && (!type || attrs.type === type);
+    const out = this.activeEngine.knn(lat, lng, this.k, filter);
+    const isKm = this.engineName === 'square';
+    let best = null;
+    for (const cand of out.results) {
+      const distM = isKm ? cand.dist * 1000 : cand.dist;
+      if (distM > this.maxRadiusM) continue;
+      const driver = this.drivers.get(cand.id);
+      if (!driver || driver.state !== DRIVER_STATES.IDLE) continue;
+      const scored = scoreDispatchCandidate(distM, driver.attrs);
+      if (!best || scored.score < best.score) best = { driver, distM, score: scored.score };
+    }
+    return best;
+  }
+
+  /**
+   * Pair WAITING pool requests. For each unpaired request: look for a compatible partner
+   * (H3 cell proximity + direction), plan the best stop order, and assign one nearby driver.
+   * If nobody is found the request optionally gets a simulated co-rider, and after
+   * `poolWaitSec` it falls back to a normal solo ride.
+   */
+  _processPooling(events) {
+    const waiting = [];
+    for (const r of this.requests.values()) {
+      if (r.state === REQUEST_STATES.WAITING && r.pool && !r.poolFallback) waiting.push(r);
+    }
+    if (waiting.length === 0) return;
+
+    const used = new Set();
+    for (const a of waiting) {
+      if (used.has(a.id)) continue;
+
+      let paired = false;
+      for (const b of waiting) {
+        if (b.id === a.id || used.has(b.id)) continue;
+        if ((a.vehicleType ?? 'cab') !== (b.vehicleType ?? 'cab')) continue;
+        if (!poolCompatible(a, b)) continue;
+        const plan = planPoolRoute(a, b, { maxDetourFactor: this.maxDetourFactor });
+        if (!plan) continue;
+        if (this._startPool(a, b, plan, events)) {
+          used.add(a.id);
+          used.add(b.id);
+          paired = true;
+          break;
+        }
+      }
+      if (paired) continue;
+
+      const waited = this.simTimeSec - a.createdAtSec;
+      if (a.isUser && this.autoPoolPartner && !a.partnerSpawned && waited >= this.poolPartnerDelaySec) {
+        a.partnerSpawned = true;
+        const partner = this._spawnPoolPartner(a);
+        events.push({
+          type: 'request_created',
+          requestId: partner.id,
+          pickup: partner.pickup,
+          dropoff: partner.dropoff,
+        });
+        // Give the new co-rider at least one full tick to be paired before any solo fallback
+        // (at high simulation speed a single tick can be longer than `poolWaitSec`).
+        continue;
+      }
+      if (waited >= this.poolWaitSec) {
+        a.poolFallback = true;
+        events.push({ type: 'pool_fallback', requestId: a.id, isUser: a.isUser });
+      }
+    }
+  }
+
+  /** Create a simulated co-rider travelling roughly the same way as `req`. */
+  _spawnPoolPartner(req) {
+    const jitter = (metres) => ((this.rand() * 2 - 1) * metres) / 111000;
+    const nearby = (pt, metres) => {
+      for (let i = 0; i < 10; i += 1) {
+        const cand = { lat: pt.lat + jitter(metres), lng: pt.lng + jitter(metres) };
+        if (isPointOnLand(cand.lat, cand.lng, this.city)) return cand;
+      }
+      return { lat: pt.lat, lng: pt.lng };
+    };
+    const partner = this.createRequest({
+      pickup: nearby(req.pickup, 300),
+      dropoff: nearby(req.dropoff, 400),
+      isUser: false,
+      vehicleType: req.vehicleType,
+      pool: true,
+    });
+    partner.simulatedPartner = true;
+    return partner;
+  }
+
+  /** Assign one driver to two pooled riders following the planned stop order. */
+  _startPool(a, b, plan, events) {
+    const first = plan.stops[0];
+    const type = a.vehicleType ?? b.vehicleType ?? null;
+    const best = this._findIdleDriver(first.lat, first.lng, type);
+    if (!best) return false;
+
+    const { driver, distM } = best;
+    this.poolSeq += 1;
+    const poolId = `pool-${this.poolSeq}`;
+    const pool = {
+      id: poolId,
+      requestIds: [a.id, b.id],
+      driverId: driver.id,
+      stops: plan.stops.map((s) => ({ ...s })),
+      leg: 0,
+      legPaths: null,
+      polyline: null,
+      soloM: plan.soloM,
+      plannedM: plan.totalM,
+      savedM: plan.savedM,
+      detours: plan.detours,
+      simulatedPartner: Boolean(a.simulatedPartner || b.simulatedPartner),
+    };
+    this.pools.set(poolId, pool);
+
+    const needsRoute = typeof this.onPoolMatch === 'function';
+    driver.state = DRIVER_STATES.TO_PICKUP;
+    driver.requestId = a.id;
+    driver.poolId = poolId;
+    driver.attrs = { ...driver.attrs, available: false };
+    driver.path = [];
+    driver.pathIndex = 0;
+    driver.routePending = needsRoute;
+    driver.routePendingTicks = 0;
+    this.activeEngine.setAttrs(driver.id, { available: false });
+    this.bruteEngine.setAttrs(driver.id, { available: false });
+
+    for (const r of [a, b]) {
+      r.state = REQUEST_STATES.MATCHED;
+      r.driverId = driver.id;
+      r.matchedAtSec = this.simTimeSec;
+      r.matchDistM = Number(distM.toFixed(1));
+      r.poolId = poolId;
+
+      const waitSec = this.simTimeSec - r.createdAtSec;
+      this.metrics.matches += 1;
+      this.metrics.waitTimeSumSec += waitSec;
+      this.metrics.recentWaitTimesSec.push(Number(waitSec.toFixed(2)));
+      if (this.metrics.recentWaitTimesSec.length > 200) this.metrics.recentWaitTimesSec.shift();
+
+      events.push({
+        type: 'matched',
+        requestId: r.id,
+        driverId: driver.id,
+        pickup: r.pickup,
+        dropoff: r.dropoff,
+        distM: r.matchDistM,
+        waitSec: Number(waitSec.toFixed(2)),
+        isUser: r.isUser,
+        pooled: true,
+        poolId,
+      });
+    }
+
+    events.push({
+      type: 'pool_matched',
+      poolId,
+      driverId: driver.id,
+      requestIds: pool.requestIds,
+      stops: pool.stops,
+      savedM: pool.savedM,
+      soloM: pool.soloM,
+      plannedM: pool.plannedM,
+      detours: pool.detours,
+      simulatedPartner: pool.simulatedPartner,
+    });
+
+    if (needsRoute) {
+      try {
+        this.onPoolMatch({
+          poolId,
+          driverId: driver.id,
+          from: { lat: driver.lat, lng: driver.lng },
+          stops: pool.stops,
+        });
+      } catch {
+        this.setPoolRoute(poolId, null);
+      }
+    } else {
+      this.setPoolRoute(poolId, null);
+    }
+    return true;
+  }
+
+  /**
+   * Give a pooled trip its road geometry: one polyline through the driver's position and
+   * every stop, in order. Pass `null` to fall back to straight lines between stops.
+   * Releases the driver if it was holding for the route.
+   */
+  setPoolRoute(poolId, polyline) {
+    const pool = this.pools.get(poolId);
+    if (!pool) return null;
+    const driver = this.drivers.get(pool.driverId);
+
+    let legs = splitPolylineByStops(polyline, pool.stops);
+    if (legs) {
+      pool.polyline = polyline.map((p) => ({ lat: p.lat, lng: p.lng }));
+    } else {
+      legs = pool.stops.map((s) => [{ lat: s.lat, lng: s.lng }]);
+      pool.polyline = [
+        ...(driver ? [{ lat: driver.lat, lng: driver.lng }] : []),
+        ...pool.stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+      ];
+    }
+    pool.legPaths = legs;
+
+    if (driver && driver.poolId === poolId) {
+      driver.path = legs[pool.leg] ?? [];
+      driver.pathIndex = 0;
+      driver.routePending = false;
+      driver.routePendingTicks = 0;
+    }
+    return { polyline: pool.polyline, legs: legs.length };
+  }
+
+  /** A pooled driver reached its current stop: board / drop off a rider, then head to the next. */
+  _arrivePoolStop(driver, events) {
+    const pool = this.pools.get(driver.poolId);
+    if (!pool) {
+      driver.poolId = null;
+      return;
+    }
+    const stop = pool.stops[pool.leg];
+    const req = this.requests.get(stop.requestId);
+
+    if (stop.kind === 'pickup') {
+      driver.state = DRIVER_STATES.ON_TRIP; // at least one rider is on board from now on
+      if (req) {
+        req.state = REQUEST_STATES.PICKED_UP;
+        req.pickedUpAtSec = this.simTimeSec;
+        events.push({
+          type: 'pickup',
+          requestId: req.id,
+          driverId: driver.id,
+          isUser: req.isUser,
+          pooled: true,
+          poolId: pool.id,
+        });
+      }
+    } else if (req) {
+      req.state = REQUEST_STATES.COMPLETED;
+      req.completedAtSec = this.simTimeSec;
+      this.metrics.completedTrips += 1;
+      this.recentTrips.push({
+        id: req.id,
+        driverId: driver.id,
+        pickup: req.pickup,
+        dropoff: req.dropoff,
+        completedAtSec: req.completedAtSec,
+      });
+      if (this.recentTrips.length > 50) this.recentTrips.shift();
+      this.requests.delete(req.id);
+      events.push({
+        type: 'completed',
+        requestId: req.id,
+        driverId: driver.id,
+        isUser: req.isUser,
+        pooled: true,
+        poolId: pool.id,
+      });
+    }
+
+    pool.leg += 1;
+    if (pool.leg < pool.stops.length) {
+      const next = pool.stops[pool.leg];
+      driver.requestId = next.requestId;
+      driver.path = pool.legPaths?.[pool.leg] ?? [{ lat: next.lat, lng: next.lng }];
+      driver.pathIndex = 0;
+      return;
+    }
+
+    // Pool finished: free the driver and record the savings
+    this.metrics.pooledTrips += 1;
+    this.metrics.poolRiders += pool.requestIds.length;
+    this.metrics.poolSavedM += pool.savedM;
+    events.push({ type: 'pool_completed', poolId: pool.id, driverId: driver.id, savedM: pool.savedM });
+    this.pools.delete(pool.id);
+
+    driver.state = DRIVER_STATES.IDLE;
+    driver.requestId = null;
+    driver.poolId = null;
+    driver.path = null;
+    driver.pathIndex = 0;
+    driver.attrs = { ...driver.attrs, available: true, idleSeconds: 0 };
+    this.activeEngine.setAttrs(driver.id, { available: true, idleSeconds: 0 });
+    this.bruteEngine.setAttrs(driver.id, { available: true, idleSeconds: 0 });
+  }
+
   /**
    * Advance the simulation by one tick (`tickMs * speed`).
    */
@@ -393,9 +755,13 @@ export class TripSimulation {
       });
     }
 
-    // 2. Match WAITING requests or cancel after waitTimeoutSec
+    // 2a. Pair compatible ride-pool requests (H3 pre-filter + stop-order planner)
+    this._processPooling(events);
+
+    // 2b. Match WAITING requests or cancel after waitTimeoutSec
     for (const req of this.requests.values()) {
       if (req.state !== REQUEST_STATES.WAITING) continue;
+      if (req.pool && !req.poolFallback) continue; // still searching for a co-rider
       const matched = this._tryMatchRequest(req, events);
       if (!matched && this.simTimeSec - req.createdAtSec >= this.waitTimeoutSec) {
         req.state = REQUEST_STATES.CANCELLED;
@@ -435,8 +801,12 @@ export class TripSimulation {
       if (driver.routePending) {
         driver.routePendingTicks = (driver.routePendingTicks ?? 0) + 1;
         if (driver.routePendingTicks <= ROUTE_PENDING_MAX_TICKS) continue;
-        const pendingReq = this.requests.get(driver.requestId);
-        driver.path = pendingReq ? [pendingReq.pickup] : [];
+        if (driver.poolId) {
+          this.setPoolRoute(driver.poolId, null); // straight-line legs
+        } else {
+          const pendingReq = this.requests.get(driver.requestId);
+          driver.path = pendingReq ? [pendingReq.pickup] : [];
+        }
         driver.routePending = false;
       }
 
@@ -454,6 +824,11 @@ export class TripSimulation {
       this.activeEngine.move(driver.id, moved.lat, moved.lng);
       this.bruteEngine.move(driver.id, moved.lat, moved.lng);
       driverUpdates.push({ id: driver.id, lat: moved.lat, lng: moved.lng, state: driver.state });
+
+      if (moved.arrived && driver.poolId) {
+        this._arrivePoolStop(driver, events);
+        continue;
+      }
 
       if (moved.arrived) {
         const req = this.requests.get(driver.requestId);
@@ -537,6 +912,12 @@ export class TripSimulation {
       bruteLatencyUs: this.metrics.bruteLatencyUs,
       parityChecks: this.metrics.parityChecks,
       parityMismatches: this.metrics.parityMismatches,
+      pooling: {
+        pooledTrips: this.metrics.pooledTrips,
+        poolRiders: this.metrics.poolRiders,
+        poolSavedKm: Number((this.metrics.poolSavedM / 1000).toFixed(2)),
+        activePools: this.pools.size,
+      },
     };
   }
 
@@ -553,6 +934,8 @@ export class TripSimulation {
       reqSeq: this.reqSeq,
       drivers: Array.from(this.drivers.values()),
       requests: Array.from(this.requests.values()),
+      pools: Array.from(this.pools.values()),
+      poolSeq: this.poolSeq,
       recentTrips: this.recentTrips,
       metrics: this.metrics,
     };
@@ -588,6 +971,11 @@ export class TripSimulation {
     for (const r of snap.requests ?? []) {
       this.requests.set(r.id, r);
     }
+    this.pools.clear();
+    for (const p of snap.pools ?? []) {
+      this.pools.set(p.id, p);
+    }
+    this.poolSeq = snap.poolSeq ?? 0;
     return true;
   }
 }
