@@ -1,3 +1,4 @@
+import { remainingPath } from '../geoUtils.js';
 import { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import { TILE_URL } from '../api.js';
@@ -40,6 +41,7 @@ export default function MapView({
   riderDraft,
   riderRide,
   riderPolyline,
+  riderPickupPolyline,
   onMapClick,
 }) {
   const containerRef = useRef(null);
@@ -380,13 +382,24 @@ export default function MapView({
         const isTrip = riderRide.status === 'ON_TRIP';
 
         if (!isTrip && riderDraft?.pickup) {
-          L.polyline(
-            [
-              [drv.lat, drv.lng],
-              [riderDraft.pickup.lat, riderDraft.pickup.lng],
-            ],
-            { color: '#f59e0b', weight: 3, dashArray: '6 5', opacity: 0.95 }
-          ).addTo(group);
+          if (riderPickupPolyline?.length >= 2) {
+            // Road route the driver is actually following to the pickup (only the part still ahead)
+            L.polyline(
+              remainingPath(riderPickupPolyline, drv).map((p) => [p.lat, p.lng]),
+              { color: '#f59e0b', weight: 5, opacity: 0.95 }
+            )
+              .bindTooltip('Driver route to pickup')
+              .addTo(group);
+          } else {
+            // Route still loading: temporary straight guide line
+            L.polyline(
+              [
+                [drv.lat, drv.lng],
+                [riderDraft.pickup.lat, riderDraft.pickup.lng],
+              ],
+              { color: '#f59e0b', weight: 3, dashArray: '6 5', opacity: 0.95 }
+            ).addTo(group);
+          }
         }
 
         const icon = L.divIcon({
@@ -461,7 +474,7 @@ export default function MapView({
         }).addTo(group);
       }
     }
-  }, [queryPoint, matchResult, batchResult, riderDraft, riderRide, riderPolyline, drivers]);
+  }, [queryPoint, matchResult, batchResult, riderDraft, riderRide, riderPolyline, riderPickupPolyline, drivers]);
 
   return (
     <div className="map-wrap">

@@ -38,6 +38,9 @@ function samplePoisson(lambda, rand) {
   return k - 1;
 }
 
+/** Failsafe: release a driver waiting for a road route after this many ticks. */
+const ROUTE_PENDING_MAX_TICKS = 200;
+
 /**
  * Advance a driver along a polyline path by `budgetM` metres.
  */
@@ -91,6 +94,13 @@ export class TripSimulation {
       tickMs = 500,
       seed = 42,
     } = options;
+
+    /**
+     * Optional hook for rider-initiated (isUser) requests. Called synchronously on match with
+     * `{ requestId, driverId, from, to }` so the host can fetch a road route for the pickup leg
+     * and call `setPickupPath()`. The matched driver holds position until the route arrives.
+     */
+    this.onUserMatch = options.onUserMatch ?? null;
 
     this.cityId = cityId;
     this.city = getCity(cityId);
@@ -285,8 +295,11 @@ export class TripSimulation {
     driver.state = DRIVER_STATES.TO_PICKUP;
     driver.requestId = req.id;
     driver.attrs = { ...driver.attrs, available: false };
-    driver.path = req.pickupPath ?? [req.pickup];
+    const needsRoute = Boolean(req.isUser && !req.pickupPath && typeof this.onUserMatch === 'function');
+    driver.path = needsRoute ? [] : (req.pickupPath ?? [req.pickup]);
     driver.pathIndex = 0;
+    driver.routePending = needsRoute;
+    driver.routePendingTicks = 0;
 
     this.activeEngine.setAttrs(driver.id, { available: false });
     this.bruteEngine.setAttrs(driver.id, { available: false });
@@ -314,7 +327,48 @@ export class TripSimulation {
       waitSec: Number(waitSec.toFixed(2)),
       isUser: req.isUser,
     });
+
+    if (needsRoute) {
+      try {
+        this.onUserMatch({
+          requestId: req.id,
+          driverId: driver.id,
+          from: { lat: driver.lat, lng: driver.lng },
+          to: { lat: req.pickup.lat, lng: req.pickup.lng },
+        });
+      } catch {
+        this.setPickupPath(req.id, [req.pickup]);
+      }
+    }
     return true;
+  }
+
+  /**
+   * Provide the road polyline the matched driver should follow to reach the pickup point.
+   * Releases the driver if it was holding for a route. Returns the final path (or null).
+   *
+   * @param {string} requestId
+   * @param {Array<{lat:number,lng:number}>} polyline
+   */
+  setPickupPath(requestId, polyline) {
+    const req = this.requests.get(requestId);
+    if (!req || !Array.isArray(polyline) || polyline.length === 0) return null;
+
+    const path = polyline.map((pt) => ({ lat: pt.lat, lng: pt.lng }));
+    const last = path[path.length - 1];
+    if (greatCircleDistance(last.lat, last.lng, req.pickup.lat, req.pickup.lng) > 1) {
+      path.push({ lat: req.pickup.lat, lng: req.pickup.lng });
+    }
+    req.pickupPath = path;
+
+    const driver = this.drivers.get(req.driverId);
+    if (driver && driver.requestId === requestId && driver.state === DRIVER_STATES.TO_PICKUP) {
+      driver.path = path;
+      driver.pathIndex = 0;
+      driver.routePending = false;
+      driver.routePendingTicks = 0;
+    }
+    return path;
   }
 
   /**
@@ -376,6 +430,14 @@ export class TripSimulation {
           driverUpdates.push({ id: driver.id, lat: nextLat, lng: nextLng, state: driver.state });
         }
         continue;
+      }
+
+      if (driver.routePending) {
+        driver.routePendingTicks = (driver.routePendingTicks ?? 0) + 1;
+        if (driver.routePendingTicks <= ROUTE_PENDING_MAX_TICKS) continue;
+        const pendingReq = this.requests.get(driver.requestId);
+        driver.path = pendingReq ? [pendingReq.pickup] : [];
+        driver.routePending = false;
       }
 
       if (!driver.path || driver.path.length === 0) continue;

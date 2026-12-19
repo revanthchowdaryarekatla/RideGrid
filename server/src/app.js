@@ -85,6 +85,30 @@ export function createApp(options = {}) {
     directBroadcast(event);
   }
 
+  // Rider-initiated trips: fetch a real road route for the driver -> pickup leg so the
+  // approaching driver follows streets exactly like the pickup -> drop-off leg does.
+  /** @type {Map<string, Promise<{ polyline: Array<{lat:number,lng:number}>, source: string }>>} */
+  const pendingPickupRoutes = new Map();
+
+  sim.onUserMatch = ({ requestId, driverId, from, to }) => {
+    const job = getRoutePolyline({ pickup: from, dropoff: to, timeoutMs: 2500 })
+      .catch(() => ({ polyline: [from, to], source: 'straight_line' }))
+      .then((route) => {
+        const polyline = sim.setPickupPath(requestId, route.polyline) ?? route.polyline;
+        pubsubHub.publish(REDIS_CHANNELS.EVENTS, {
+          type: 'events',
+          events: [
+            { type: 'pickup_route', requestId, driverId, polyline, routeSource: route.source },
+          ],
+        });
+        return { polyline, source: route.source };
+      })
+      .finally(() => {
+        pendingPickupRoutes.delete(requestId);
+      });
+    pendingPickupRoutes.set(requestId, job);
+  };
+
   function buildMetricsPayload() {
     return {
       type: 'metrics',
@@ -660,11 +684,17 @@ export function createApp(options = {}) {
       pubsubHub.publish(REDIS_CHANNELS.EVENTS, { type: 'events', events: tick.events });
     }
 
+    // If a driver was matched right away, wait (briefly) for the driver -> pickup road route
+    const pendingPickup = pendingPickupRoutes.get(created.id);
+    const pickupRoute = pendingPickup ? await pendingPickup : null;
+
     return res.status(201).json({
       ok: true,
       request: sim.requests.get(created.id) ?? created,
       routeSource: route.source,
       polyline: route.polyline,
+      pickupPolyline: pickupRoute?.polyline ?? null,
+      pickupRouteSource: pickupRoute?.source ?? null,
       cacheHitRate: routeCache.hitRate,
     });
   });

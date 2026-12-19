@@ -1,3 +1,4 @@
+import { pathLengthM, remainingPath } from './geoUtils.js';
 import { useCallback, useEffect, useState } from 'react';
 import {
   WS_URL,
@@ -109,6 +110,7 @@ export default function App() {
   // Rider Mode state
   const [riderDraft, setRiderDraft] = useState(null); // { pickup, dropoff }
   const [riderRide, setRiderRide] = useState(null); // { requestId, status, driver, distM, routeSource, polyline }
+  const [pickupRoutes, setPickupRoutes] = useState({}); // requestId -> road polyline (driver -> pickup)
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
@@ -193,6 +195,9 @@ export default function App() {
 
           // Update Rider Mode status if user's ride progressed
           for (const ev of msg.events) {
+            if (ev.type === 'pickup_route' && Array.isArray(ev.polyline)) {
+              setPickupRoutes((prev) => ({ ...prev, [ev.requestId]: ev.polyline }));
+            }
             setRiderRide((cur) => {
               if (!cur || cur.requestId !== ev.requestId) return cur;
               if (ev.type === 'matched') {
@@ -342,6 +347,9 @@ export default function App() {
         }
         const res = await submitRiderRequest(nextDraft);
         const req = res.request;
+        if (res.pickupPolyline) {
+          setPickupRoutes((prev) => ({ ...prev, [req.id]: res.pickupPolyline }));
+        }
         setRiderRide({
           requestId: req.id,
           status:
@@ -427,6 +435,11 @@ export default function App() {
       Math.sin(dLat / 2) ** 2 +
       Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
     liveRemainingM = 6371007.18 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+  const riderPickupRoute = riderRide?.requestId ? pickupRoutes[riderRide.requestId] : null;
+  if (riderRide?.status === 'TO_PICKUP' && matchedDriverObj && riderPickupRoute?.length >= 2) {
+    // Use remaining road distance (not straight-line) while the driver approaches the pickup
+    liveRemainingM = pathLengthM(remainingPath(riderPickupRoute, matchedDriverObj));
   }
   const etaSeconds =
     liveRemainingM != null
@@ -546,6 +559,9 @@ export default function App() {
                         }
                         const res = await submitRiderRequest(demoDraft);
                         const req = res.request;
+        if (res.pickupPolyline) {
+          setPickupRoutes((prev) => ({ ...prev, [req.id]: res.pickupPolyline }));
+        }
                         setRiderRide({
                           requestId: req.id,
                           status: req.state === 'MATCHED' ? 'TO_PICKUP' : 'FINDING',
@@ -977,6 +993,7 @@ export default function App() {
             riderDraft={riderDraft}
             riderRide={riderRide}
             riderPolyline={riderRide?.polyline}
+            riderPickupPolyline={riderPickupRoute}
             onMapClick={handleMapClick}
           />
         </div>
