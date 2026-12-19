@@ -12,7 +12,7 @@ It combines custom spatial indexing algorithms, real-time driver simulation, int
 |---|---|
 | **Live Application** | https://h3-spatialindex-engine-team-1.onrender.com |
 | **Backend API** | https://ridegrid-api-ljh6.onrender.com |
-| **GitHub Repository** | https://github.com/revanthchowdaryarekatla/H3-spatialindex-engine |
+| **GitHub Repository** | https://github.com/revanthchowdaryarekatla/RideGrid |
 
 ## 📌 Project Overview
 
@@ -35,7 +35,8 @@ The project demonstrates the performance and trade-offs of different spatial ind
 ### 2. Real-Time Driver Simulation
 - Simulates thousands of moving drivers.
 - Supports different vehicle types such as bikes, autos, and cabs.
-- Generates ride requests dynamically.
+- Models driver and rider trip states, including idle, approaching pickup, on-trip, completed, and cancelled.
+- Generates ride requests dynamically using Poisson arrivals.
 - Supports uniform and clustered driver distributions.
 - Simulates driver movement, pickup, trips, and completion.
 - Supports New York City and Hyderabad configurations.
@@ -49,23 +50,35 @@ The project demonstrates the performance and trade-offs of different spatial ind
 - Dispatch scoring and driver matching.
 - Batch matching without double-booking drivers.
 
-### 4. Rider Application
-- Select pickup and drop-off locations directly on the map.
-- Request a demo ride.
-- Automatically match an available driver.
-- Display vehicle movement and route information.
-- Track estimated arrival time.
-- Monitor trip progress and completion.
+### 4. Rider Application and Ride Pooling
+- Select pickup and drop-off locations directly on the interactive map.
+- Choose a supported vehicle type: bike, auto, or cab.
+- View fare estimates based on road distance, estimated duration, vehicle type, and city.
+- Receive driver matching, vehicle details, ETA, and live trip progress.
+- Follow road-based routes returned by OSRM, including the driver's route to the pickup point.
+- Request a shared ride for eligible vehicle types (auto and cab).
+- Match compatible ride requests using H3 pickup/drop-off proximity and travel-direction similarity.
+- Plan shared pickup/drop-off stop orders while enforcing configurable detour limits.
+- Show the shared route, numbered stops, co-rider pickup/drop-off events, and pooled fare discount.
+- Fall back to a solo ride when no compatible co-rider is found.
 
-### 5. Live Monitoring and Benchmarking
-- Real-time WebSocket updates.
-- Driver activity statistics.
-- Active versus BruteForce query latency.
-- Matched and cancelled ride statistics.
-- Rider waiting-time visualization.
-- Interactive performance benchmark runner.
+### 5. Fare Estimation
+- Calculates fares using a base charge, per-kilometre rate, per-minute rate, and minimum fare.
+- Uses separate fare configurations for New York City and Hyderabad.
+- Supports vehicle-specific pricing for bikes, autos, and cabs.
+- Applies a pooled-ride discount (30% in the current fare model).
+- Exposes fare estimates through the `/fare/estimate` endpoint and includes fare information in rider requests.
 
-### 6. Redis Integration
+### 6. Live Monitoring and Benchmarking
+- Real-time WebSocket updates for driver movement, ride events, and metrics.
+- Live active-engine versus BruteForce query-latency chart.
+- Driver-state monitoring (IDLE, TO_PICKUP, ON_TRIP).
+- Matched and cancelled request statistics.
+- Rider wait-time histogram and average wait-time metric.
+- Redis connection status and route-cache hit-rate indicator.
+- Interactive benchmark page for comparing spatial engines and configurations.
+
+### 7. Redis Integration
 Redis is optional and supports:
 - Route caching.
 - Simulation snapshot persistence.
@@ -122,6 +135,29 @@ A driver in an adjacent cell might be closer than one in the current cell.
 Therefore, RideGrid progressively searches neighboring rings and applies a geometric stopping condition before terminating the search.
 
 This approach improves performance while preserving correctness against the BruteForce baseline in the documented randomized tests.
+
+### Dispatch Scoring and Batch Matching
+
+The dispatch layer does more than return the closest raw coordinates:
+
+- Filters candidates by availability and requested vehicle type.
+- Applies a maximum matching radius.
+- Scores candidates using physical distance plus penalties for lower driver ratings and longer idle time.
+- Sorts candidates by effective dispatch score and returns the top `k` results.
+- Supports batch matching across multiple riders while preventing a driver from being assigned to more than one rider in the same batch.
+
+### Shared Ride Matching
+
+Ride pooling is supported for auto and cab requests (not bikes).
+
+1. Pickup points are bucketed with H3 resolution 8 and drop-off points with resolution 7.
+2. Nearby pickup and drop-off cells are checked as a fast spatial compatibility filter.
+3. The bearing between each pickup and drop-off pair is compared to reject trips travelling in substantially different directions.
+4. For compatible requests, the planner evaluates four valid pickup/drop-off stop orders in which both riders share the vehicle.
+5. A candidate is accepted only if each rider's in-car distance stays within the configured detour factor and slack, and the shared route is shorter than the two solo trips combined.
+6. The best feasible stop order is selected and rendered as a shared route with numbered stops.
+
+The current planner uses great-circle distances for pool compatibility and stop-order planning. Road polylines are used by the rider trip flow for route display and fare distance calculation.
 
 ## 🏗️ System Architecture
 
@@ -185,6 +221,8 @@ The following results are from the project's documented benchmark dataset.
 
 **Important:** These are local algorithm benchmark measurements in microseconds, not end-to-end production API response times. The benchmark methodology includes warm-up queries and correctness checks against BruteForce before timing.
 
+The benchmark dataset also includes a **uniform-versus-clustered comparison at 20,000 drivers**, SquareGrid cell-size sweeps, H3 resolution sweeps, driver-move throughput measurements, and an H3 hotspot-refinement before/after experiment. The interactive benchmark page displays the available comparison results, including mean/median latency, points measured, speedup, and latency reduction. Exact parity is checked against BruteForce before timed benchmark runs.
+
 ## 📁 Project Structure
 
 ```text
@@ -197,12 +235,16 @@ H3-spatialindex-engine/
 │   │   │   ├── squareGrid.js
 │   │   │   ├── h3Grid.js
 │   │   │   ├── dispatch.js
+│   │   │   ├── pool.js
 │   │   │   ├── geo.js
 │   │   │   └── redisGeo.js
 │   │   └── test/
 │   │
 │   ├── sim/
 │   │   ├── src/
+│   │   │   ├── simulation.js
+│   │   │   ├── cities.js
+│   │   │   └── fares.js
 │   │   └── test/
 │   │
 │   └── bench/
@@ -251,7 +293,7 @@ H3-spatialindex-engine/
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/revanthchowdaryarekatla/H3-spatialindex-engine.git
+git clone https://github.com/revanthchowdaryarekatla/RideGrid.git
 
 cd H3-spatialindex-engine
 ```
@@ -373,8 +415,10 @@ The backend exposes REST endpoints for driver management, nearest-neighbor queri
 | POST | `/sim/start` | Start simulation |
 | POST | `/sim/stop` | Stop simulation |
 | POST | `/sim/config` | Configure simulation |
+| POST | `/sim/restore` | Restore a saved simulation snapshot |
 | POST | `/sim/surge` | Generate hotspot demand |
-| POST | `/rider/request` | Create a rider trip |
+| GET | `/fare/estimate` | Estimate trip fares for supported vehicle types |
+| POST | `/rider/request` | Create a rider trip, optionally requesting a pooled ride |
 
 ### WebSocket
 
