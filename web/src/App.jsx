@@ -1,5 +1,5 @@
 import { pathLengthM, remainingPath } from './geoUtils.js';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   WS_URL,
   batchMatchRiders,
@@ -32,6 +32,15 @@ function formatDist(dist, unit, displayUnit = 'mi') {
 
 // How often driver points move; nearest-driver results are recalculated after each move
 const UPDATE_MS = 3000;
+
+// Vehicle filter for the Ops map (empty key = any vehicle type)
+const VEHICLE_FILTERS = [
+  { key: '', label: 'Any', emoji: '🚗' },
+  { key: 'bike', label: 'Bike', emoji: '🏍️' },
+  { key: 'auto', label: 'Auto', emoji: '🛺' },
+  { key: 'cab', label: 'Cab', emoji: '🚕' },
+];
+const VEHICLE_EMOJI = { bike: '🏍️', auto: '🛺', cab: '🚕' };
 
 function initialTheme() {
   try {
@@ -68,6 +77,14 @@ export default function App() {
   });
 
   const [drivers, setDrivers] = useState([]);
+  const vehicleCounts = useMemo(() => {
+    const counts = { bike: 0, auto: 0, cab: 0 };
+    for (const d of drivers) {
+      const t = d.attrs?.type;
+      if (t in counts) counts[t] += 1;
+    }
+    return counts;
+  }, [drivers]);
   const [activeRequests, setActiveRequests] = useState([]);
   const [cells, setCells] = useState([]);
   const [driverCount, setDriverCount] = useState(1000);
@@ -346,7 +363,7 @@ export default function App() {
     } else if (queryPoint) {
       runQuery(queryPoint.lat, queryPoint.lng, { keepExplain: true });
       if (explainData) {
-        explainNearest({ ...queryPoint, k, engine })
+        explainNearest({ ...queryPoint, k, engine, type: vehicleType || undefined })
           .then((res) => {
             setExplainData(res);
             setExplainStep((s) => Math.min(s, res.steps.length - 1));
@@ -1028,6 +1045,36 @@ export default function App() {
 
                   <div className="control-row">
                     <div className="control-label">
+                      <span>Vehicle type</span>
+                      <strong>
+                        {vehicleType
+                          ? `${VEHICLE_EMOJI[vehicleType]} ${vehicleType} only`
+                          : 'Any vehicle'}
+                      </strong>
+                    </div>
+                    <div className="btn-group">
+                      {VEHICLE_FILTERS.map((v) => (
+                        <button
+                          key={v.key || 'any'}
+                          className={`pill-btn ${vehicleType === v.key ? 'active' : ''}`}
+                          title={v.key ? `${vehicleCounts[v.key]} ${v.label} drivers on the map` : 'All drivers'}
+                          onClick={() => {
+                            setVehicleType(v.key);
+                            if (queryPoint) runQuery(queryPoint.lat, queryPoint.lng, { type: v.key });
+                          }}
+                        >
+                          {v.emoji} {v.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ fontSize: '0.75rem', color: '#93a3c8', marginTop: 4 }}>
+                      🏍️ {vehicleCounts.bike} · 🛺 {vehicleCounts.auto} · 🚕 {vehicleCounts.cab} drivers
+                      {vehicleType ? ' — other types are dimmed on the map' : ''}
+                    </div>
+                  </div>
+
+                  <div className="control-row">
+                    <div className="control-label">
                       <span>Nearest k</span>
                       <strong>{k}</strong>
                     </div>
@@ -1121,7 +1168,7 @@ export default function App() {
                   {matchResult.results.map((r, idx) => (
                     <li className="driver-item" key={r.id}>
                       <span>
-                        #{idx + 1} <strong>{r.id}</strong> ({r.attrs?.type})
+                        #{idx + 1} {VEHICLE_EMOJI[r.attrs?.type] ?? ''} <strong>{r.id}</strong> ({r.attrs?.type})
                       </span>
                       <span>{formatDist(r.dist, matchResult.unit, cityConfig.distanceUnit)}</span>
                     </li>
@@ -1137,6 +1184,7 @@ export default function App() {
                         lng: queryPoint.lng,
                         k,
                         engine,
+                        type: vehicleType || undefined,
                       });
                       setExplainData(res);
                       setExplainStep(0);
@@ -1217,6 +1265,7 @@ export default function App() {
             riderRide={riderRide}
             riderPolyline={riderRide?.polyline}
             riderPickupPolyline={riderPickupRoute}
+            vehicleFilter={vehicleType}
             poolRoute={riderRide?.poolId ? poolRoutes[riderRide.poolId] : null}
             riderRequestId={riderRide?.requestId}
             onMapClick={handleMapClick}
