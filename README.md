@@ -49,6 +49,7 @@ The project demonstrates the performance and trade-offs of different spatial ind
 - Query Explainer for understanding spatial search.
 - Dispatch scoring and driver matching.
 - Batch matching without double-booking drivers.
+- Vehicle-type filter for the nearest-driver search: choose Bike, Auto, or Cab (or Any) and only drivers of that type are returned, other types are dimmed on the map, and the Query Explainer follows the same filter.
 
 ### 4. Rider Application and Ride Pooling
 - Select pickup and drop-off locations directly on the interactive map.
@@ -502,4 +503,3 @@ For a deeper technical understanding, refer to:
 ---
 
 ⭐ If you find this project interesting, consider giving the repository a star!
-

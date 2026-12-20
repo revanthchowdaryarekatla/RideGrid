@@ -42,6 +42,7 @@ export default function MapView({
   riderRide,
   riderPolyline,
   riderPickupPolyline,
+  vehicleFilter,
   poolRoute,
   riderRequestId,
   onMapClick,
@@ -242,6 +243,9 @@ export default function MapView({
       seen.add(d.id);
       const state = d.state ?? (d.attrs?.available === false ? 'ON_TRIP' : 'IDLE');
       const color = driverStateColor(state);
+      // When a vehicle type is selected, drivers of other types are dimmed
+      const dim = Boolean(vehicleFilter) && d.attrs?.type !== vehicleFilter;
+      const opacity = dim ? 0.07 : state === 'IDLE' ? 0.65 : 0.95;
 
       let marker = markerMapRef.current.get(d.id);
       if (!marker) {
@@ -250,7 +254,7 @@ export default function MapView({
           radius,
           color,
           fillColor: color,
-          fillOpacity: state === 'IDLE' ? 0.65 : 0.95,
+          fillOpacity: opacity,
           weight: 0,
           interactive: false,
         }).addTo(group);
@@ -265,6 +269,7 @@ export default function MapView({
           startTime: now,
           durationMs: 450,
           state,
+          dim,
         });
       } else {
         const anim = animStateRef.current.get(d.id);
@@ -275,12 +280,13 @@ export default function MapView({
           anim.targetLng = d.lng;
           anim.startTime = now;
         }
-        if (anim.state !== state) {
+        if (anim.state !== state || anim.dim !== dim) {
           anim.state = state;
+          anim.dim = dim;
           marker.setStyle({
             color,
             fillColor: color,
-            fillOpacity: state === 'IDLE' ? 0.65 : 0.95,
+            fillOpacity: opacity,
           });
         }
       }
@@ -296,7 +302,7 @@ export default function MapView({
         }
       }
     }
-  }, [drivers]);
+  }, [drivers, vehicleFilter]);
 
   // Smooth requestAnimationFrame interpolation loop for moving drivers
   useEffect(() => {
@@ -516,7 +522,7 @@ export default function MapView({
               ? 'Tracking your NYC ride'
               : 'Tap drop-off location on the map'
             : 'Tap pickup location on the map'
-          : 'Click anywhere on the map to request the k nearest drivers'}
+          : `Click anywhere on the map to find the k nearest ${vehicleFilter ? `${vehicleFilter} ` : ''}drivers`}
       </div>
       <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
     </div>
